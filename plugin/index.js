@@ -4,6 +4,7 @@ var MIN_CACHE_BYTES = 256 * 1024 * 1024;
 var MAX_CACHE_BYTES = 100 * GIB;
 var DEFAULT_SETTINGS = Object.freeze({
   autoCache: true,
+  prefetchNext: true,
   cacheRoot: "",
   downloadRoot: "",
   cacheLimitBytes: GIB
@@ -33,6 +34,7 @@ function normalizeSettings(value) {
   const rawLimit = Number(source.cacheLimitBytes ?? DEFAULT_SETTINGS.cacheLimitBytes);
   return {
     autoCache: Boolean(source.autoCache ?? DEFAULT_SETTINGS.autoCache),
+    prefetchNext: Boolean(source.prefetchNext ?? DEFAULT_SETTINGS.prefetchNext),
     cacheRoot: normalizePath(source.cacheRoot),
     downloadRoot: normalizePath(source.downloadRoot),
     cacheLimitBytes: clamp(
@@ -175,16 +177,21 @@ function challengeDetails(payload) {
     return !hasInvalidChallengeId(value) && Boolean(challengeId(value)) && (code === 20028 || failedStatus(value) || missingStatusSsaChallenge(value));
   }) ?? null;
 }
-async function requestWithVerification(ctx, requestOnce) {
+function requestCanceled(options) {
+  return Boolean(options?.signal?.aborted) || options?.isCurrent?.() === false;
+}
+async function requestWithVerification(ctx, requestOnce, options) {
+  if (requestCanceled(options)) return null;
   const first = await requestOnce();
+  if (requestCanceled(options)) return null;
   const challenge = challengeDetails(first);
   if (!challenge) return hasBusinessFailure(first) ? null : first;
   const verify = ctx?.kugouVerification?.request;
   if (typeof verify !== "function") return null;
   const verified = await verify(challengeId(challenge));
-  if (!verified?.ok) return null;
+  if (!verified?.ok || requestCanceled(options)) return null;
   const retry = await requestOnce();
-  return challengeDetails(retry) || hasBusinessFailure(retry) ? null : retry;
+  return requestCanceled(options) || challengeDetails(retry) || hasBusinessFailure(retry) ? null : retry;
 }
 function isHttpURL(value) {
   if (typeof value !== "string" || !value.trim()) return "";
@@ -265,30 +272,31 @@ function extractSongURLs(payload) {
   }
   return urls;
 }
-async function resolveKugouTrackURLs(ctx, hash, quality) {
+async function resolveKugouTrackURLs(ctx, hash, quality, options) {
   const actualHash = validHash(hash);
   const actualQuality = normalizeQuality(quality);
   const music = ctx?.kugou?.music;
   if (!actualHash || !actualQuality || typeof music?.getSongUrl !== "function") return null;
-  const payload = await requestWithVerification(ctx, () => music.getSongUrl(actualHash, actualQuality));
+  const payload = await requestWithVerification(ctx, () => music.getSongUrl(actualHash, actualQuality), options);
   if (!payload) return null;
   const urls = extractSongURLs(payload);
   if (!urls.length) return null;
   return { urls, extension: sourceExtension(payload, urls) };
 }
-async function resolveKugouSource(ctx, track, requestedQuality) {
+async function resolveKugouSource(ctx, track, requestedQuality, options) {
   const catalogHash = validHash(track?.hash);
   const quality = normalizeQuality(requestedQuality);
   const music = ctx?.kugou?.music;
   if (!catalogHash || !quality || typeof music?.getSongPrivilegeLite !== "function" || typeof music?.getSongUrl !== "function") return null;
   const privilege = await requestWithVerification(
     ctx,
-    () => music.getSongPrivilegeLite(catalogHash, track?.albumId)
+    () => music.getSongPrivilegeLite(catalogHash, track?.albumId),
+    options
   );
   if (!privilege) return null;
   const actual = selectQualityHash(track, privilege, quality);
   if (!actual) return null;
-  const resolved = await resolveKugouTrackURLs(ctx, actual.hash, actual.quality);
+  const resolved = await resolveKugouTrackURLs(ctx, actual.hash, actual.quality, options);
   if (!resolved) return null;
   return {
     catalogHash,
@@ -1193,9 +1201,13 @@ function validLookup(lookup, expected = {}) {
 }
 async function fileResult(ctx, path, quality) {
   if (!ABSOLUTE_PATH_PATTERN.test(String(path ?? "")) || typeof ctx?.fs?.getFileUrl !== "function") return null;
-  const result = await ctx.fs.getFileUrl(path);
-  if (!result?.ok || !result.url) return null;
-  return { url: result.url, quality, effect: "none" };
+  try {
+    const result = await ctx.fs.getFileUrl(path);
+    if (!result?.ok || !result.url) return null;
+    return { url: result.url, quality, effect: "none" };
+  } catch {
+    return null;
+  }
 }
 async function completeResult(ctx, lookup, quality) {
   if (lookup?.status !== "complete" || !lookup.path) return null;
@@ -1234,10 +1246,10 @@ function itemMatchesTrack(item, catalogHash) {
   const hashes = [item?.track?.catalogHash, item?.track?.hash, details?.hash].map((value) => String(value ?? "").trim().toLowerCase()).filter(Boolean);
   return hashes.includes(catalogHash);
 }
-async function listCache(client) {
+async function listCache(client, requestOptions) {
   if (typeof client?.cacheList !== "function") return [];
   try {
-    const view = await client.cacheList();
+    const view = await client.cacheList(requestOptions);
     const items = Array.isArray(view) ? view : view?.items;
     return Array.isArray(items) ? items : [];
   } catch {
@@ -1252,9 +1264,9 @@ async function downloadFallback(ctx, downloads, track, quality) {
   }
   return null;
 }
-async function localFileFallback(ctx, client, downloads, track, quality, excludeKeys) {
+async function localFileFallback(ctx, client, downloads, track, quality, excludeKeys, requestOptions) {
   const catalogHash = track.hash.trim().toLowerCase();
-  const cached = (await listCache(client)).filter((item) => item?.status === "complete" && itemMatchesTrack(item, catalogHash) && !excludeKeys?.has(itemKey(item))).map((item) => ({ kind: "cache", key: itemKey(item), quality: cacheKeyDetails(itemKey(item))?.quality }));
+  const cached = (await listCache(client, requestOptions)).filter((item) => item?.status === "complete" && itemMatchesTrack(item, catalogHash) && !excludeKeys?.has(itemKey(item))).map((item) => ({ kind: "cache", key: itemKey(item), quality: cacheKeyDetails(itemKey(item))?.quality }));
   const saved = downloadRecordList(downloads).filter((record) => sameDownload(record, track)).map((record) => ({ kind: "download", record, quality: normalizeQuality(record.quality) ?? cacheKeyDetails(record.key)?.quality }));
   const candidates = [...cached, ...saved].sort((left, right) => qualityDistance(left.quality, quality) - qualityDistance(right.quality, quality));
   for (const candidate of candidates) {
@@ -1262,9 +1274,12 @@ async function localFileFallback(ctx, client, downloads, track, quality, exclude
       const local = await fileResult(ctx, candidate.record.path, candidate.quality ?? quality);
       if (local) return local;
     } else {
-      const lookup = validLookup(await client.cacheLookup({ key: candidate.key }), { key: candidate.key });
-      const local = await completeResult(ctx, lookup, quality);
-      if (local) return local;
+      try {
+        const lookup = validLookup(await client.cacheLookup({ key: candidate.key }, requestOptions), { key: candidate.key });
+        const local = await completeResult(ctx, lookup, quality);
+        if (local) return local;
+      } catch {
+      }
     }
   }
   return null;
@@ -1280,26 +1295,40 @@ async function partialFromLookup(ctx, lookup, quality) {
   if (ranges.length > 0 && !ranges.some((range) => Number(range?.start) === 0 && Number(range?.end) > 0)) return null;
   return fileResult(ctx, lookup.path, cachedQuality(lookup, quality));
 }
-async function partialFallback(ctx, client, track, quality) {
+async function partialFallback(ctx, client, track, quality, requestOptions) {
   const catalogHash = track.hash.trim().toLowerCase();
-  const items = (await listCache(client)).filter((item) => playablePartialItem(item) && itemMatchesTrack(item, catalogHash)).sort((left, right) => qualityDistance(cacheKeyDetails(itemKey(left))?.quality, quality) - qualityDistance(cacheKeyDetails(itemKey(right))?.quality, quality));
+  const items = (await listCache(client, requestOptions)).filter((item) => playablePartialItem(item) && itemMatchesTrack(item, catalogHash)).sort((left, right) => qualityDistance(cacheKeyDetails(itemKey(left))?.quality, quality) - qualityDistance(cacheKeyDetails(itemKey(right))?.quality, quality));
   for (const item of items) {
     const key = itemKey(item);
-    const lookup = validLookup(await client.cacheLookup({ key }), { key });
-    const local = await partialFromLookup(ctx, lookup, quality);
-    if (local) return local;
+    try {
+      const lookup = validLookup(await client.cacheLookup({ key }, requestOptions), { key });
+      const local = await partialFromLookup(ctx, lookup, quality);
+      if (local) return local;
+    } catch {
+    }
   }
   return null;
 }
-function resolveSourceWithTimeout(ctx, track, quality, timeoutMs) {
+function resolveSourceWithTimeout(ctx, track, quality, timeoutMs, signal, isCurrent) {
+  if (signal?.aborted) return Promise.resolve(null);
   const requested = Number(timeoutMs);
   const limit = Number.isFinite(requested) && requested > 0 ? requested : 8e3;
   let timer;
-  const sourcePromise = Promise.resolve().then(() => resolveKugouSource(ctx, track, quality)).catch(() => null);
+  const sourcePromise = Promise.resolve().then(() => resolveKugouSource(ctx, track, quality, { signal, isCurrent })).catch(() => null);
   const timeoutPromise = new Promise((resolve) => {
     timer = setTimeout(() => resolve(null), limit);
   });
-  return Promise.race([sourcePromise, timeoutPromise]).finally(() => clearTimeout(timer));
+  let abort;
+  const candidates = [sourcePromise, timeoutPromise];
+  if (signal) candidates.push(new Promise((resolve) => {
+    abort = () => resolve(null);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  }));
+  return Promise.race(candidates).finally(() => {
+    clearTimeout(timer);
+    if (abort) signal.removeEventListener("abort", abort);
+  });
 }
 function sourceTrack(track, source) {
   return {
@@ -1324,27 +1353,32 @@ function warnOnceFactory(ctx) {
     ctx?.toast?.warning?.("Music cache could not resolve this song.");
   };
 }
-async function partialAfterFailure(ctx, client, track, quality, lookups) {
+async function partialAfterFailure(ctx, client, track, quality, lookups, requestOptions) {
   for (const lookup of lookups) {
     const local = await partialFromLookup(ctx, lookup, quality);
     if (local) return local;
   }
-  return partialFallback(ctx, client, track, quality);
+  return partialFallback(ctx, client, track, quality, requestOptions);
 }
 async function resolveCachedOrProxy(options) {
   const { ctx, runtime, taskStore, settings = {}, track, effect = "none", forceReload = false, warn: warn2, downloads, sourceTimeoutMs } = options ?? {};
   const quality = normalizeQuality(options?.quality);
   const client = runtime?.client;
+  const requestOptions = options?.signal ? { signal: options.signal } : void 0;
+  const canceled = () => Boolean(options?.signal?.aborted) || options?.isCurrent?.() === false;
+  const partial = (lookups) => options?.prefetch || canceled() ? null : partialAfterFailure(ctx, client, track, quality, lookups, requestOptions);
   try {
-    if (effect !== "none" || !quality || !validTrack(track)) return null;
-    if (!runtimeState(runtime) || !client || typeof client.cacheLookup !== "function") {
-      return await downloadFallback(ctx, downloads, track, quality);
-    }
+    if (canceled() || effect !== "none" || !quality || !validTrack(track)) return null;
+    const saved = await downloadFallback(ctx, downloads, track, quality);
+    if (canceled()) return null;
+    if (saved) return saved;
+    if (!runtimeState(runtime) || !client || typeof client.cacheLookup !== "function") return null;
     const catalogHash = track.hash.trim().toLowerCase();
     const alias = validLookup(
-      await client.cacheLookup({ catalogHash, requestedQuality: quality, effect: "none" }),
+      await client.cacheLookup({ catalogHash, requestedQuality: quality, effect: "none" }, requestOptions),
       { catalogHash, requestedQuality: quality }
     );
+    if (canceled()) return null;
     if (!alias) {
       warn2?.();
       return null;
@@ -1352,19 +1386,21 @@ async function resolveCachedOrProxy(options) {
     const localAlias = await completeResult(ctx, alias, quality);
     if (localAlias) return localAlias;
     if (alias.status === "complete") {
-      return await localFileFallback(ctx, client, downloads, track, quality, /* @__PURE__ */ new Set([alias.key]));
+      return await localFileFallback(ctx, client, downloads, track, quality, /* @__PURE__ */ new Set([alias.key]), requestOptions);
     }
-    const localBeforeNetwork = await localFileFallback(ctx, client, downloads, track, quality);
+    const localBeforeNetwork = await localFileFallback(ctx, client, downloads, track, quality, void 0, requestOptions);
     if (localBeforeNetwork) return localBeforeNetwork;
+    if (canceled()) return null;
     if (settings.autoCache === false) {
-      return await partialAfterFailure(ctx, client, track, quality, [alias]);
+      return await partial([alias]);
     }
-    const source = await resolveSourceWithTimeout(ctx, track, quality, sourceTimeoutMs);
+    const source = await resolveSourceWithTimeout(ctx, track, quality, sourceTimeoutMs, options?.signal, options?.isCurrent);
+    if (canceled()) return null;
     if (!source) {
-      return await partialAfterFailure(ctx, client, track, quality, [alias]);
+      return await partial([alias]);
     }
     const helperTrack2 = sourceTrack(track, source);
-    const actual = validLookup(await client.cacheLookup({ key: helperTrack2.key }), { key: helperTrack2.key });
+    const actual = validLookup(await client.cacheLookup({ key: helperTrack2.key }, requestOptions), { key: helperTrack2.key });
     if (!actual) {
       warn2?.();
       return null;
@@ -1377,15 +1413,26 @@ async function resolveCachedOrProxy(options) {
       return null;
     }
     if (typeof client.createSession !== "function") {
-      return await partialAfterFailure(ctx, client, track, quality, [actual, alias]);
+      return await partial([actual, alias]);
     }
-    const session = await client.createSession({ track: helperTrack2, remoteUrl: remoteURL });
+    if (canceled()) return null;
+    let session;
+    try {
+      session = await client.createSession({ track: helperTrack2, remoteUrl: remoteURL }, requestOptions);
+    } catch {
+      return await partial([actual, alias]);
+    }
     if (!session?.playUrl) {
-      return await partialAfterFailure(ctx, client, track, quality, [actual, alias]);
+      return await partial([actual, alias]);
     }
-    return { url: session.playUrl, quality: source.quality, effect: "none" };
+    return {
+      url: session.playUrl,
+      quality: source.quality,
+      effect: "none",
+      ...options?.prefetch && session.taskId ? { taskId: session.taskId } : {}
+    };
   } catch {
-    warn2?.();
+    if (!canceled()) warn2?.();
     return null;
   }
 }
@@ -1414,6 +1461,153 @@ function createAudioResolver(ctx, runtime, settingsRef, taskStore, downloads) {
       });
     }
   };
+}
+
+// src/prefetch.js
+var HASH = /^[0-9a-f]{16,128}$/i;
+var identity = (track) => String(track?.id ?? track?.trackId ?? track?.songId ?? "");
+var supported = (track) => track && String(track.source ?? "").toLowerCase() !== "cloud" && HASH.test(String(track.hash ?? "").trim());
+var playable = (track) => track && track.isPlayable !== false && track.playable !== false && Boolean(String(track.hash ?? "").trim() || String(track.audioUrl ?? "").trim()) && track.privilege !== 40 && (track.privilege !== 5 || track.oldCpy === 1);
+function selectNextTrack(player, playlist, { shuffleValid = true } = {}) {
+  const currentID = String(player?.currentTrackId ?? "");
+  if (!currentID || player.playMode === "single") return null;
+  const sourceID = player.currentSourceQueueId;
+  const queue = sourceID ? playlist?.getQueueById?.(sourceID) : playlist?.activeQueue;
+  if (queue?.id === "queue:personal-fm" || queue?.id === "queue:listen-together") return null;
+  if (sourceID && !queue) return null;
+  const songs = queue?.songs ?? player.currentPlaylist;
+  if (!Array.isArray(songs) || !songs.length) return null;
+  const index = songs.findIndex((song) => identity(song) === currentID);
+  if (index < 0) return null;
+  for (const id of queue?.queuedNextTrackIds ?? []) {
+    const candidate = songs.find((song) => identity(song) === String(id) && identity(song) !== currentID && playable(song));
+    if (candidate) return supported(candidate) ? candidate : null;
+  }
+  const mode = queue?.id === "queue:home-discover" ? "sequential" : player.playMode;
+  if (mode === "random") {
+    if (!shuffleValid || player.shuffleQueueLength !== songs.length || !Array.isArray(player.shuffleQueue)) return null;
+    const nextIndex = player.shuffleQueue.find((value) => Number.isInteger(value) && value !== index && playable(songs[value]));
+    const candidate = songs[nextIndex];
+    return supported(candidate) ? candidate : null;
+  }
+  if (mode !== "list" && mode !== "sequential") return null;
+  for (let offset = 1; offset < songs.length; offset += 1) {
+    const nextIndex = index + offset;
+    if (mode === "sequential" && nextIndex >= songs.length) return null;
+    const candidate = songs[nextIndex % songs.length];
+    if (playable(candidate)) return supported(candidate) ? candidate : null;
+  }
+  return null;
+}
+function createNextTrackPrefetcher(ctx, runtime, settingsRef, taskStore, downloads, options = {}) {
+  const timers = options.timers ?? globalThis;
+  const resolve = options.resolve ?? resolveCachedOrProxy;
+  const now = options.now ?? Date.now;
+  const attempts = /* @__PURE__ */ new Map();
+  let disposed = false;
+  let active = null;
+  let timer = null;
+  let observedClient = runtime?.client;
+  let shuffleSnapshot = null;
+  const player = () => ctx?.player?.store ?? ctx?.stores?.player;
+  const playlist = () => ctx?.playlist?.store ?? ctx?.stores?.playlist;
+  const backgroundContext = { ...ctx, kugouVerification: { request: async () => ({ ok: false }) } };
+  function shuffleValid(state, library) {
+    if (state.playMode !== "random") {
+      shuffleSnapshot = null;
+      return true;
+    }
+    const queue = state.currentSourceQueueId ? library?.getQueueById?.(state.currentSourceQueueId) : library?.activeQueue;
+    const songs = queue?.songs ?? state.currentPlaylist ?? [];
+    const order = JSON.stringify([queue?.id, songs.map((song) => [identity(song), song?.hash])]);
+    const indices = JSON.stringify(state.shuffleQueue);
+    const unchangedShuffle = Boolean(shuffleSnapshot) && shuffleSnapshot.reference === state.shuffleQueue && shuffleSnapshot.indices === indices;
+    const stale = unchangedShuffle && (shuffleSnapshot.stale || shuffleSnapshot.order !== order);
+    shuffleSnapshot = { order, indices, reference: state.shuffleQueue, stale };
+    return !stale;
+  }
+  const busy = () => (taskStore?.tasks?.value ?? []).some((task) => task?.kind === "cache" && (task.state === "buffering" || task.state === "running" || task.state === "queued"));
+  const helperAvailable = () => !taskStore?.error?.value;
+  function plan() {
+    const settings = settingsRef?.value ?? {};
+    const state = player();
+    const position = Number(state?.currentTime);
+    if (disposed || settings.autoCache === false || settings.prefetchNext === false || !runtime?.client || !state?.isPlaying || state.isLoading || state.awaitingTrackLoad || state.autoNextSuppressed || (state.audioEffect ?? "none") !== "none" || !Number.isFinite(position) || position < 5) return null;
+    const library = playlist();
+    const track = selectNextTrack(state, library, { shuffleValid: shuffleValid(state, library) });
+    if (!track) return null;
+    const quality = normalizeQuality(state.getEffectiveAudioQuality?.(track) ?? ctx?.player?.audioQuality?.value?.effective);
+    if (!quality) return null;
+    return {
+      track,
+      quality,
+      key: JSON.stringify([state.currentSourceQueueId, state.currentTrackId, identity(track), track.hash.toLowerCase(), quality])
+    };
+  }
+  async function refresh() {
+    if (observedClient !== runtime?.client) {
+      active?.controller.abort();
+      attempts.clear();
+      observedClient = runtime?.client;
+    }
+    const next = plan();
+    if (active && (active.key !== next?.key || !helperAvailable() || busy())) active.controller.abort();
+    if (!next || active || !helperAvailable()) return;
+    const previous = attempts.get(next.key);
+    if (previous?.taskId) {
+      const task = (taskStore?.tasks?.value ?? []).find((entry) => entry?.id === previous.taskId);
+      if (!task || !["failed", "needs-url"].includes(task.state)) return;
+    }
+    if (previous && (previous.done || previous.count >= 2 || now() < previous.retryAt)) return;
+    if (busy()) return;
+    const controller = new AbortController();
+    const operation = { key: next.key, controller };
+    const client = runtime.client;
+    const validPlan = () => !controller.signal.aborted && runtime.client === client && plan()?.key === next.key;
+    const canSubmit = () => validPlan() && helperAvailable() && !busy();
+    const attempt = { count: (previous?.count ?? 0) + 1, retryAt: now() + 3e4 };
+    active = operation;
+    attempts.set(next.key, attempt);
+    while (attempts.size > 64) attempts.delete(attempts.keys().next().value);
+    try {
+      const result = await resolve({
+        ctx: backgroundContext,
+        runtime,
+        settings: settingsRef?.value ?? {},
+        taskStore,
+        downloads,
+        track: next.track,
+        quality: next.quality,
+        signal: controller.signal,
+        prefetch: true,
+        isCurrent: canSubmit
+      });
+      if (result?.url && validPlan()) {
+        if (result.taskId) attempt.taskId = result.taskId;
+        else attempt.done = true;
+      }
+    } catch {
+    } finally {
+      if ((!validPlan() || !attempt.taskId && !attempt.done && !canSubmit()) && attempts.get(next.key) === attempt) {
+        if (previous) attempts.set(next.key, previous);
+        else attempts.delete(next.key);
+      }
+      if (active === operation) active = null;
+    }
+  }
+  if (player()) timer = timers.setInterval(() => {
+    void refresh().catch(() => void 0);
+  }, 2e3);
+  return Object.freeze({
+    refresh,
+    dispose() {
+      disposed = true;
+      active?.controller.abort();
+      if (timer !== null) timers.clearInterval(timer);
+      timer = null;
+      attempts.clear();
+    }
+  });
 }
 
 // src/task-store.js
@@ -1780,6 +1974,8 @@ function createSettingsComponent(ctx, runtime, settingsRef) {
       };
       return () => h("section", { class: "echo-music-keeper-settings" }, [
         h("label", [h("span", "\u81EA\u52A8\u7F13\u5B58"), h(Switch, { modelValue: settingsRef.value.autoCache, "onUpdate:modelValue": (value) => void save({ ...settingsRef.value, autoCache: value }) })]),
+        h("label", [h("span", "\u63D0\u524D\u7F13\u5B58\u4E0B\u4E00\u9996"), h(Switch, { modelValue: settingsRef.value.prefetchNext !== false, "onUpdate:modelValue": (value) => void save({ ...settingsRef.value, prefetchNext: value }) })]),
+        h("p", { class: "echo-music-keeper-settings__notice" }, "\u5F53\u524D\u7F13\u5B58\u4EFB\u52A1\u5B8C\u6210\u540E\uFF0C\u63D0\u524D\u7F13\u5B58\u961F\u5217\u4E2D\u7684\u4E0B\u4E00\u9996\u3002\u968F\u673A\u64AD\u653E\u8DDF\u968F\u5DF2\u6392\u5B9A\u7684\u987A\u5E8F\uFF1B\u5173\u95ED\u81EA\u52A8\u7F13\u5B58\u65F6\u4E0D\u9884\u7F13\u5B58\u3002"),
         h("label", [h("span", "\u7F13\u5B58\u4E0A\u9650"), h("input", { class: "echo-music-keeper-limit-input", type: "number", min: MIN_CACHE_BYTES / GIB, max: MAX_CACHE_BYTES / GIB, step: 0.01, value: settingsRef.value.cacheLimitBytes / GIB, inputmode: "decimal", "aria-label": "\u7F13\u5B58\u4E0A\u9650\uFF08GiB\uFF09", onChange: changeCacheLimit }), h("span", "GiB")]),
         h("label", [h("span", "\u7F13\u5B58\u76EE\u5F55"), h(Input, { modelValue: settingsRef.value.cacheRoot, "onUpdate:modelValue": (value) => void changeCacheRoot(value) }), h(Button, { onClick: () => choose("cacheRoot") }, () => "\u9009\u62E9\u6587\u4EF6\u5939")]),
         h("p", { class: "echo-music-keeper-settings__effective-path" }, `\u5F53\u524D\u7F13\u5B58\u76EE\u5F55\uFF1A${cacheLocation()}`),
@@ -1818,10 +2014,12 @@ async function disposeAll(disposers) {
 function registerEchoMusicKeeperFeatures(ctx, runtime, settingsRef) {
   let taskStore;
   let downloads;
+  let prefetch;
   const registrations = [];
   try {
     taskStore = createTaskStore(ctx, runtime);
     downloads = createDownloadController(ctx, runtime, settingsRef, { taskStore });
+    prefetch = createNextTrackPrefetcher(ctx, runtime, settingsRef, taskStore, downloads);
     registrations.push(ctx.player.audioSource.register(createAudioResolver(ctx, runtime, settingsRef, taskStore, downloads)));
     downloads.registerContextMenus((dispose) => registrations.push(dispose));
     registrations.push(ctx.ui.addPage({
@@ -1838,13 +2036,15 @@ function registerEchoMusicKeeperFeatures(ctx, runtime, settingsRef) {
     return [
       ...registrations,
       () => downloads.dispose(),
-      () => taskStore.dispose()
+      () => taskStore.dispose(),
+      () => prefetch.dispose()
     ].filter((dispose) => typeof dispose === "function");
   } catch (cause) {
     const partialDisposers = [
       ...registrations,
       ...downloads ? [() => downloads.dispose()] : [],
-      ...taskStore ? [() => taskStore.dispose()] : []
+      ...taskStore ? [() => taskStore.dispose()] : [],
+      ...prefetch ? [() => prefetch.dispose()] : []
     ].filter((dispose) => typeof dispose === "function");
     throw new FeatureRegistrationError(cause, partialDisposers);
   }

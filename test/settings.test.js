@@ -29,6 +29,7 @@ test("settings shows effective default paths and saves a numeric cache limit", a
   const tree = render();
   const visibleText = nodes(tree).filter((node) => node.type === "p").map((node) => node.children);
   assert.deepEqual(visibleText, [
+    "当前缓存任务完成后，提前缓存队列中的下一首。随机播放跟随已排定的顺序；关闭自动缓存时不预缓存。",
     "当前缓存目录：C:\\Plugins\\echo-music-keeper\\cache",
     "当前下载目录：C:\\Users\\me\\Music",
     "默认缓存目录会随插件更新、重装或卸载清理。",

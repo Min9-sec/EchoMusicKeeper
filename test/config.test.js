@@ -5,6 +5,7 @@ import { GIB, normalizeSettings, toHelperConfig } from "../src/config.js";
 test("defaults to automatic caching and a one GiB limit", () => {
   assert.deepEqual(normalizeSettings(null), {
     autoCache: true,
+    prefetchNext: true,
     cacheRoot: "",
     downloadRoot: "",
     cacheLimitBytes: GIB,
@@ -21,6 +22,7 @@ test("clamps cache size and normalizes paths", () => {
     }),
     {
       autoCache: false,
+      prefetchNext: true,
       cacheRoot: "D:\\Echo Cache",
       downloadRoot: "E:\\Music",
       cacheLimitBytes: 256 * 1024 * 1024,

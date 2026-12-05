@@ -70,6 +70,8 @@ export function createSettingsComponent(ctx, runtime, settingsRef) {
       };
       return () => h("section", { class: "echo-music-keeper-settings" }, [
         h("label", [h("span", "自动缓存"), h(Switch, { modelValue: settingsRef.value.autoCache, "onUpdate:modelValue": (value) => void save({ ...settingsRef.value, autoCache: value }) })]),
+        h("label", [h("span", "提前缓存下一首"), h(Switch, { modelValue: settingsRef.value.prefetchNext !== false, "onUpdate:modelValue": (value) => void save({ ...settingsRef.value, prefetchNext: value }) })]),
+        h("p", { class: "echo-music-keeper-settings__notice" }, "当前缓存任务完成后，提前缓存队列中的下一首。随机播放跟随已排定的顺序；关闭自动缓存时不预缓存。"),
         h("label", [h("span", "缓存上限"), h("input", { class: "echo-music-keeper-limit-input", type: "number", min: MIN_CACHE_BYTES / GIB, max: MAX_CACHE_BYTES / GIB, step: 0.01, value: settingsRef.value.cacheLimitBytes / GIB, inputmode: "decimal", "aria-label": "缓存上限（GiB）", onChange: changeCacheLimit }), h("span", "GiB")]),
         h("label", [h("span", "缓存目录"), h(Input, { modelValue: settingsRef.value.cacheRoot, "onUpdate:modelValue": (value) => void changeCacheRoot(value) }), h(Button, { onClick: () => choose("cacheRoot") }, () => "选择文件夹")]),
         h("p", { class: "echo-music-keeper-settings__effective-path" }, `当前缓存目录：${cacheLocation()}`),

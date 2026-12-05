@@ -4,6 +4,7 @@ export const MAX_CACHE_BYTES = 100 * GIB;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   autoCache: true,
+  prefetchNext: true,
   cacheRoot: "",
   downloadRoot: "",
   cacheLimitBytes: GIB,
@@ -40,6 +41,7 @@ export function normalizeSettings(value) {
   const rawLimit = Number(source.cacheLimitBytes ?? DEFAULT_SETTINGS.cacheLimitBytes);
   return {
     autoCache: Boolean(source.autoCache ?? DEFAULT_SETTINGS.autoCache),
+    prefetchNext: Boolean(source.prefetchNext ?? DEFAULT_SETTINGS.prefetchNext),
     cacheRoot: normalizePath(source.cacheRoot),
     downloadRoot: normalizePath(source.downloadRoot),
     cacheLimitBytes: clamp(

@@ -77,9 +77,14 @@ function validLookup(lookup, expected = {}) {
 
 async function fileResult(ctx, path, quality) {
   if (!ABSOLUTE_PATH_PATTERN.test(String(path ?? "")) || typeof ctx?.fs?.getFileUrl !== "function") return null;
-  const result = await ctx.fs.getFileUrl(path);
-  if (!result?.ok || !result.url) return null;
-  return { url: result.url, quality, effect: "none" };
+  try {
+    const result = await ctx.fs.getFileUrl(path);
+    if (!result?.ok || !result.url) return null;
+    return { url: result.url, quality, effect: "none" };
+  } catch {
+    // A moved or unreadable file must not hide other local copies.
+    return null;
+  }
 }
 
 async function completeResult(ctx, lookup, quality) {
@@ -130,10 +135,10 @@ function itemMatchesTrack(item, catalogHash) {
   return hashes.includes(catalogHash);
 }
 
-async function listCache(client) {
+async function listCache(client, requestOptions) {
   if (typeof client?.cacheList !== "function") return [];
   try {
-    const view = await client.cacheList();
+    const view = await client.cacheList(requestOptions);
     const items = Array.isArray(view) ? view : view?.items;
     return Array.isArray(items) ? items : [];
   } catch {
@@ -153,9 +158,9 @@ async function downloadFallback(ctx, downloads, track, quality) {
   return null;
 }
 
-async function localFileFallback(ctx, client, downloads, track, quality, excludeKeys) {
+async function localFileFallback(ctx, client, downloads, track, quality, excludeKeys, requestOptions) {
   const catalogHash = track.hash.trim().toLowerCase();
-  const cached = (await listCache(client))
+  const cached = (await listCache(client, requestOptions))
     .filter((item) => item?.status === "complete" && itemMatchesTrack(item, catalogHash) && !excludeKeys?.has(itemKey(item)))
     .map((item) => ({ kind: "cache", key: itemKey(item), quality: cacheKeyDetails(itemKey(item))?.quality }));
   const saved = downloadRecordList(downloads)
@@ -167,9 +172,13 @@ async function localFileFallback(ctx, client, downloads, track, quality, exclude
       const local = await fileResult(ctx, candidate.record.path, candidate.quality ?? quality);
       if (local) return local;
     } else {
-      const lookup = validLookup(await client.cacheLookup({ key: candidate.key }), { key: candidate.key });
-      const local = await completeResult(ctx, lookup, quality);
-      if (local) return local;
+      try {
+        const lookup = validLookup(await client.cacheLookup({ key: candidate.key }, requestOptions), { key: candidate.key });
+        const local = await completeResult(ctx, lookup, quality);
+        if (local) return local;
+      } catch {
+        // An unavailable entry must not abort the remaining local candidates.
+      }
     }
   }
   return null;
@@ -188,31 +197,46 @@ async function partialFromLookup(ctx, lookup, quality) {
   return fileResult(ctx, lookup.path, cachedQuality(lookup, quality));
 }
 
-async function partialFallback(ctx, client, track, quality) {
+async function partialFallback(ctx, client, track, quality, requestOptions) {
   const catalogHash = track.hash.trim().toLowerCase();
-  const items = (await listCache(client))
+  const items = (await listCache(client, requestOptions))
     .filter((item) => playablePartialItem(item) && itemMatchesTrack(item, catalogHash))
     .sort((left, right) => qualityDistance(cacheKeyDetails(itemKey(left))?.quality, quality) - qualityDistance(cacheKeyDetails(itemKey(right))?.quality, quality));
   for (const item of items) {
     const key = itemKey(item);
-    const lookup = validLookup(await client.cacheLookup({ key }), { key });
-    const local = await partialFromLookup(ctx, lookup, quality);
-    if (local) return local;
+    try {
+      const lookup = validLookup(await client.cacheLookup({ key }, requestOptions), { key });
+      const local = await partialFromLookup(ctx, lookup, quality);
+      if (local) return local;
+    } catch {
+      // Continue looking for another cached prefix when this entry is unavailable.
+    }
   }
   return null;
 }
 
-function resolveSourceWithTimeout(ctx, track, quality, timeoutMs) {
+function resolveSourceWithTimeout(ctx, track, quality, timeoutMs, signal, isCurrent) {
+  if (signal?.aborted) return Promise.resolve(null);
   const requested = Number(timeoutMs);
   const limit = Number.isFinite(requested) && requested > 0 ? requested : 8000;
   let timer;
   const sourcePromise = Promise.resolve()
-    .then(() => resolveKugouSource(ctx, track, quality))
+    .then(() => resolveKugouSource(ctx, track, quality, { signal, isCurrent }))
     .catch(() => null);
   const timeoutPromise = new Promise((resolve) => {
     timer = setTimeout(() => resolve(null), limit);
   });
-  return Promise.race([sourcePromise, timeoutPromise]).finally(() => clearTimeout(timer));
+  let abort;
+  const candidates = [sourcePromise, timeoutPromise];
+  if (signal) candidates.push(new Promise((resolve) => {
+    abort = () => resolve(null);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  }));
+  return Promise.race(candidates).finally(() => {
+    clearTimeout(timer);
+    if (abort) signal.removeEventListener("abort", abort);
+  });
 }
 
 function sourceTrack(track, source) {
@@ -240,12 +264,12 @@ function warnOnceFactory(ctx) {
   };
 }
 
-async function partialAfterFailure(ctx, client, track, quality, lookups) {
+async function partialAfterFailure(ctx, client, track, quality, lookups, requestOptions) {
   for (const lookup of lookups) {
     const local = await partialFromLookup(ctx, lookup, quality);
     if (local) return local;
   }
-  return partialFallback(ctx, client, track, quality);
+  return partialFallback(ctx, client, track, quality, requestOptions);
 }
 
 /** Resolve cache aliases before contacting Kugou, then proxy exactly one actual cache key. */
@@ -253,17 +277,24 @@ export async function resolveCachedOrProxy(options) {
   const { ctx, runtime, taskStore, settings = {}, track, effect = "none", forceReload = false, warn, downloads, sourceTimeoutMs } = options ?? {};
   const quality = normalizeQuality(options?.quality);
   const client = runtime?.client;
+  const requestOptions = options?.signal ? { signal: options.signal } : undefined;
+  const canceled = () => Boolean(options?.signal?.aborted) || options?.isCurrent?.() === false;
+  // A playable prefix helps foreground playback, but does not mean prefetch is done.
+  const partial = (lookups) => options?.prefetch || canceled() ? null : partialAfterFailure(ctx, client, track, quality, lookups, requestOptions);
   try {
-    if (effect !== "none" || !quality || !validTrack(track)) return null;
-    if (!runtimeState(runtime) || !client || typeof client.cacheLookup !== "function") {
-      return await downloadFallback(ctx, downloads, track, quality);
-    }
+    if (canceled() || effect !== "none" || !quality || !validTrack(track)) return null;
+    // Permanent downloads are independent of helper health and network access.
+    const saved = await downloadFallback(ctx, downloads, track, quality);
+    if (canceled()) return null;
+    if (saved) return saved;
+    if (!runtimeState(runtime) || !client || typeof client.cacheLookup !== "function") return null;
 
     const catalogHash = track.hash.trim().toLowerCase();
     const alias = validLookup(
-      await client.cacheLookup({ catalogHash, requestedQuality: quality, effect: "none" }),
+      await client.cacheLookup({ catalogHash, requestedQuality: quality, effect: "none" }, requestOptions),
       { catalogHash, requestedQuality: quality },
     );
+    if (canceled()) return null;
     if (!alias) {
       warn?.();
       return null;
@@ -271,21 +302,23 @@ export async function resolveCachedOrProxy(options) {
     const localAlias = await completeResult(ctx, alias, quality);
     if (localAlias) return localAlias;
     if (alias.status === "complete") {
-      return await localFileFallback(ctx, client, downloads, track, quality, new Set([alias.key]));
+      return await localFileFallback(ctx, client, downloads, track, quality, new Set([alias.key]), requestOptions);
     }
 
-    const localBeforeNetwork = await localFileFallback(ctx, client, downloads, track, quality);
+    const localBeforeNetwork = await localFileFallback(ctx, client, downloads, track, quality, undefined, requestOptions);
     if (localBeforeNetwork) return localBeforeNetwork;
+    if (canceled()) return null;
     if (settings.autoCache === false) {
-      return await partialAfterFailure(ctx, client, track, quality, [alias]);
+      return await partial([alias]);
     }
 
-    const source = await resolveSourceWithTimeout(ctx, track, quality, sourceTimeoutMs);
+    const source = await resolveSourceWithTimeout(ctx, track, quality, sourceTimeoutMs, options?.signal, options?.isCurrent);
+    if (canceled()) return null;
     if (!source) {
-      return await partialAfterFailure(ctx, client, track, quality, [alias]);
+      return await partial([alias]);
     }
     const helperTrack = sourceTrack(track, source);
-    const actual = validLookup(await client.cacheLookup({ key: helperTrack.key }), { key: helperTrack.key });
+    const actual = validLookup(await client.cacheLookup({ key: helperTrack.key }, requestOptions), { key: helperTrack.key });
     if (!actual) {
       warn?.();
       return null;
@@ -299,15 +332,24 @@ export async function resolveCachedOrProxy(options) {
       return null;
     }
     if (typeof client.createSession !== "function") {
-      return await partialAfterFailure(ctx, client, track, quality, [actual, alias]);
+      return await partial([actual, alias]);
     }
-    const session = await client.createSession({ track: helperTrack, remoteUrl: remoteURL });
+    if (canceled()) return null;
+    let session;
+    try {
+      session = await client.createSession({ track: helperTrack, remoteUrl: remoteURL }, requestOptions);
+    } catch {
+      return await partial([actual, alias]);
+    }
     if (!session?.playUrl) {
-      return await partialAfterFailure(ctx, client, track, quality, [actual, alias]);
+      return await partial([actual, alias]);
     }
-    return { url: session.playUrl, quality: source.quality, effect: "none" };
+    return {
+      url: session.playUrl, quality: source.quality, effect: "none",
+      ...(options?.prefetch && session.taskId ? { taskId: session.taskId } : {}),
+    };
   } catch {
-    warn?.();
+    if (!canceled()) warn?.();
     return null;
   }
 }

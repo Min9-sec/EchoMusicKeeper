@@ -44,7 +44,7 @@ test("registers every feature once and returns one disposer per owned resource",
   assert.deepEqual(registrations.map(([, name]) => name), [
     "resolver", "menu:download", "menu:reveal-download", "menu:delete-download", "page", "settings", "css",
   ]);
-  assert.equal(disposers.length, 9);
+  assert.equal(disposers.length, 10);
   assert.equal(registrations[0][2].id, "echo-music-keeper");
   for (const [, name, item] of registrations.filter(([, name]) => name.startsWith("menu:"))) {
     assert.equal(typeof item.label, "string");
@@ -92,6 +92,7 @@ test("activation normalizes settings, contains helper launch failure, and deacti
   await assert.doesNotReject(activate(ctx));
   assert.deepEqual(refs[0].value, {
     autoCache: false,
+    prefetchNext: true,
     cacheRoot: "D:\\Cache",
     downloadRoot: "",
     cacheLimitBytes: 256 * 1024 * 1024,

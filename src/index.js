@@ -1,6 +1,7 @@
 import { normalizeSettings } from "./config.js";
 import { createDownloadController } from "./downloads.js";
 import { createHelperRuntime } from "./helper-runtime.js";
+import { createNextTrackPrefetcher } from "./prefetch.js";
 import { createAudioResolver } from "./resolver.js";
 import { createTaskStore } from "./task-store.js";
 import { createManagementPage } from "./ui/page.js";
@@ -31,10 +32,12 @@ async function disposeAll(disposers) {
 export function registerEchoMusicKeeperFeatures(ctx, runtime, settingsRef) {
   let taskStore;
   let downloads;
+  let prefetch;
   const registrations = [];
   try {
     taskStore = createTaskStore(ctx, runtime);
     downloads = createDownloadController(ctx, runtime, settingsRef, { taskStore });
+    prefetch = createNextTrackPrefetcher(ctx, runtime, settingsRef, taskStore, downloads);
     registrations.push(ctx.player.audioSource.register(createAudioResolver(ctx, runtime, settingsRef, taskStore, downloads)));
     downloads.registerContextMenus((dispose) => registrations.push(dispose));
     registrations.push(ctx.ui.addPage({
@@ -52,12 +55,14 @@ export function registerEchoMusicKeeperFeatures(ctx, runtime, settingsRef) {
       ...registrations,
       () => downloads.dispose(),
       () => taskStore.dispose(),
+      () => prefetch.dispose(),
     ].filter((dispose) => typeof dispose === "function");
   } catch (cause) {
     const partialDisposers = [
       ...registrations,
       ...(downloads ? [() => downloads.dispose()] : []),
       ...(taskStore ? [() => taskStore.dispose()] : []),
+      ...(prefetch ? [() => prefetch.dispose()] : []),
     ].filter((dispose) => typeof dispose === "function");
     throw new FeatureRegistrationError(cause, partialDisposers);
   }

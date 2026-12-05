@@ -136,16 +136,22 @@ function challengeDetails(payload) {
   }) ?? null;
 }
 
-async function requestWithVerification(ctx, requestOnce) {
+function requestCanceled(options) {
+  return Boolean(options?.signal?.aborted) || options?.isCurrent?.() === false;
+}
+
+async function requestWithVerification(ctx, requestOnce, options) {
+  if (requestCanceled(options)) return null;
   const first = await requestOnce();
+  if (requestCanceled(options)) return null;
   const challenge = challengeDetails(first);
   if (!challenge) return hasBusinessFailure(first) ? null : first;
   const verify = ctx?.kugouVerification?.request;
   if (typeof verify !== "function") return null;
   const verified = await verify(challengeId(challenge));
-  if (!verified?.ok) return null;
+  if (!verified?.ok || requestCanceled(options)) return null;
   const retry = await requestOnce();
-  return challengeDetails(retry) || hasBusinessFailure(retry) ? null : retry;
+  return requestCanceled(options) || challengeDetails(retry) || hasBusinessFailure(retry) ? null : retry;
 }
 
 function isHttpURL(value) {
@@ -239,12 +245,12 @@ export function extractSongURLs(payload) {
 }
 
 /** Resolve validated URLs for one exact Kugou hash/quality pair. */
-export async function resolveKugouTrackURLs(ctx, hash, quality) {
+export async function resolveKugouTrackURLs(ctx, hash, quality, options) {
   const actualHash = validHash(hash);
   const actualQuality = normalizeQuality(quality);
   const music = ctx?.kugou?.music;
   if (!actualHash || !actualQuality || typeof music?.getSongUrl !== "function") return null;
-  const payload = await requestWithVerification(ctx, () => music.getSongUrl(actualHash, actualQuality));
+  const payload = await requestWithVerification(ctx, () => music.getSongUrl(actualHash, actualQuality), options);
   if (!payload) return null;
   const urls = extractSongURLs(payload);
   if (!urls.length) return null;
@@ -252,7 +258,7 @@ export async function resolveKugouTrackURLs(ctx, hash, quality) {
 }
 
 /** Resolve one validated Kugou playback source, retrying one verified security challenge at most once. */
-export async function resolveKugouSource(ctx, track, requestedQuality) {
+export async function resolveKugouSource(ctx, track, requestedQuality, options) {
   const catalogHash = validHash(track?.hash);
   const quality = normalizeQuality(requestedQuality);
   const music = ctx?.kugou?.music;
@@ -261,11 +267,12 @@ export async function resolveKugouSource(ctx, track, requestedQuality) {
   const privilege = await requestWithVerification(
     ctx,
     () => music.getSongPrivilegeLite(catalogHash, track?.albumId),
+    options,
   );
   if (!privilege) return null;
   const actual = selectQualityHash(track, privilege, quality);
   if (!actual) return null;
-  const resolved = await resolveKugouTrackURLs(ctx, actual.hash, actual.quality);
+  const resolved = await resolveKugouTrackURLs(ctx, actual.hash, actual.quality, options);
   if (!resolved) return null;
   return {
     catalogHash,
